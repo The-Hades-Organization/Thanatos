@@ -6233,8 +6233,9 @@ dependencies = [
 
 [[package]]
 name = "thanatos-app"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
+ "chrono",
  "gpui-component",
  "gpui-pre",
  "gpui-pre-platform",
@@ -6247,7 +6248,7 @@ dependencies = [
 
 [[package]]
 name = "thanatos-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "hades-core",
  "serde_json",
@@ -6257,7 +6258,7 @@ dependencies = [
 
 [[package]]
 name = "thanatos-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "hades-core",
  "indexmap",

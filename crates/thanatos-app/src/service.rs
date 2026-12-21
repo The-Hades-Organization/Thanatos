@@ -11,18 +11,50 @@ use hades_core::paths;
 use hades_core::work::{WorkOptions, load_work_env};
 use serde_json::Value;
 use thanatos_core::build::build_postmortem;
+use thanatos_core::cited::{Touched, touched_files};
 use thanatos_core::gather::{GatherOptions, SystemExec, gather, journal_facts, window_of};
 use thanatos_core::input::{id_of, parse_input};
-use thanatos_core::model::{IndexEntry, Postmortem, SourceResult, SourceStatus};
+use thanatos_core::model::{
+    Citation, IndexEntry, Postmortem, SearchHit, SourceResult, SourceStatus,
+};
 use thanatos_core::proc::{Outcome, SpawnOptions, spawn};
 use thanatos_core::settings::{self, Settings};
 use thanatos_core::source::{SourceDeps, fetch_source};
 use thanatos_core::store::{
-    exists, list_postmortems, read_markdown, read_postmortem, save_postmortem,
+    cited_files, exists, list_postmortems, read_markdown, read_postmortem, save_postmortem,
+    search_postmortems,
 };
 
 pub fn listar(dir: &Path) -> Vec<IndexEntry> {
     list_postmortems(dir)
+}
+
+/// `hades thanatos search <termo>`: o primeiro trecho de cada `.md` que contém o termo, sem caixa.
+pub fn buscar(dir: &Path, termo: &str) -> Result<Vec<SearchHit>, String> {
+    search_postmortems(dir, termo).map_err(|e| e.to_string())
+}
+
+/// O que `hades thanatos cited` achou: quantos arquivos foram tocados e quais já foram citados.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Citados {
+    pub tocados: usize,
+    pub citacoes: Vec<Citation>,
+}
+
+/// `hades thanatos cited`: lê os arquivos tocados (`git diff`, `gh pr view` ou a lista) e os confere contra os
+/// post-mortems gravados. Bloqueia: só roda no executor de fundo.
+pub fn citados(ctx: &Contexto, alvo: &Touched) -> Result<Citados, String> {
+    let exec = SystemExec {
+        cwd: ctx.repo_top.clone(),
+        timeout: Duration::from_secs(u64::from(ctx.ajustes.io_timeout_s)),
+        gh_token: ctx.gh_token.clone(),
+    };
+    let tocados = touched_files(&exec, &ctx.repo, alvo).map_err(|e| e.to_string())?;
+    let citacoes = cited_files(&ctx.dir, &tocados).map_err(|e| e.to_string())?;
+    Ok(Citados {
+        tocados: tocados.len(),
+        citacoes,
+    })
 }
 
 /// O documento aberto: o `.json` tipado e o `.md` (que pode faltar, ou ter sido removido à mão).

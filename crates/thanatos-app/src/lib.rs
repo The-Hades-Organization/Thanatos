@@ -1,5 +1,6 @@
 //! View gpui do Thanatos, exportada para o app próprio e para o painel do Hades.
 
+mod linha_do_tempo;
 mod service;
 mod view;
 pub mod vm;

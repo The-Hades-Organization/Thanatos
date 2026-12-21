@@ -1,6 +1,7 @@
 //! Regra de negócio do Thanatos, sem interface.
 
 pub mod build;
+pub mod cited;
 pub mod gather;
 pub mod input;
 pub mod jsdate;

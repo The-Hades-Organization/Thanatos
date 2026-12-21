@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
-    relative,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, px, relative,
 };
 use gpui_component::input::{InputEvent, InputState};
 use hades_core::Env;
@@ -15,22 +15,25 @@ use hades_ui::components::{
     Align, Button, Card, Confirm, CopyButton, DataTable, EmptyState, MarkdownView, MetaList, Meter,
     Page, PageHeader, Rail, RailBrand, RailGroup, RailItem, RailStat, Segmented, SettingOrigin,
     SettingRow, SettingsBar, SettingsGroup, Skeleton, Spinner, StatusBadge, StatusBar, TermBlock,
-    TextField, Timeline,
+    TextField,
 };
 use hades_ui::embed::{Embutida, FerramentaEmbutida, FerramentaInfo};
 use hades_ui::icons::IconName;
 use hades_ui::tokens::space;
 use hades_ui::{Tone, palette};
 
-use crate::service::{self, ConfigDoCore, Contexto, Criado, Documento, FonteConfig};
+use crate::linha_do_tempo::LinhaDoTempo;
+use crate::service::{self, Citados, ConfigDoCore, Contexto, Criado, Documento, FonteConfig};
 use crate::vm::config::{Origem, Pagina, Tipo};
+use crate::vm::consulta::{self, COLUNAS_BUSCA, COLUNAS_CITADOS, COLUNAS_LISTA, ModoCitados};
+use crate::vm::documento;
 use crate::vm::novo::{self, AVISO_REFAZER, Confirmacao, Modo, Validacao};
-use crate::vm::{self, COLUNAS_LISTA, Tarefa, Tela};
-use thanatos_core::model::IndexEntry;
+use crate::vm::{self, Tarefa, Tela};
+use thanatos_core::model::{IndexEntry, SearchHit};
 
 const PERIODO_MS: u64 = 1000;
 const TIQUES_LISTA: u32 = 5;
-const FRACAO_LISTA: f32 = 0.34;
+const FRACAO_LISTA: f32 = 0.46;
 
 pub struct ThanatosView {
     env: Env,
@@ -62,6 +65,25 @@ pub struct ThanatosView {
     t_config: Tarefa,
     t_gravar: Tarefa,
     opts: Embutida,
+    filtro: Entity<InputState>,
+    filtro_texto: String,
+    campo_busca: Entity<InputState>,
+    busca: Option<Result<(String, Vec<SearchHit>), String>>,
+    t_busca: Tarefa,
+    campo_citados: Entity<InputState>,
+    modo_citados: ModoCitados,
+    erro_citados: Option<&'static str>,
+    citados: Option<Result<Citados, String>>,
+    t_citados: Tarefa,
+}
+
+/// Agora, pelo relógio do Hades (`HADES_NOW` nos testes), ou o do sistema.
+fn agora_ms(env: &Env) -> i64 {
+    hades_core::clock::now_ms(env).unwrap_or_else(|_| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64)
+    })
 }
 
 impl ThanatosView {
@@ -81,6 +103,38 @@ impl ThanatosView {
             InputEvent::PressEnter { .. } => v.gerar(cx),
             _ => {}
         })
+        .detach();
+        let filtro =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filtrar por id ou título"));
+        cx.subscribe_in(&filtro, window, |v, campo, e: &InputEvent, _, cx| {
+            if matches!(e, InputEvent::Change) {
+                v.filtro_texto = campo.read(cx).value().to_string();
+                cx.notify();
+            }
+        })
+        .detach();
+        let campo_busca =
+            cx.new(|cx| InputState::new(window, cx).placeholder("trecho do texto, ex.: timeout"));
+        cx.subscribe_in(&campo_busca, window, |v, _, e: &InputEvent, _, cx| {
+            if matches!(e, InputEvent::PressEnter { .. }) {
+                v.buscar(cx);
+            }
+        })
+        .detach();
+        let campo_citados =
+            cx.new(|cx| InputState::new(window, cx).placeholder(ModoCitados::default().dica()));
+        cx.subscribe_in(
+            &campo_citados,
+            window,
+            |v, _, e: &InputEvent, _, cx| match e {
+                InputEvent::Change => {
+                    v.erro_citados = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => v.conferir_citados(cx),
+                _ => {}
+            },
+        )
         .detach();
         let mut view = Self {
             tela: Tela::Postmortems,
@@ -110,6 +164,16 @@ impl ThanatosView {
             t_config: Tarefa::default(),
             t_gravar: Tarefa::default(),
             opts: Embutida::default(),
+            filtro,
+            filtro_texto: String::new(),
+            campo_busca,
+            busca: None,
+            t_busca: Tarefa::default(),
+            campo_citados,
+            modo_citados: ModoCitados::default(),
+            erro_citados: None,
+            citados: None,
+            t_citados: Tarefa::default(),
             env,
             cwd,
         };
@@ -307,16 +371,116 @@ impl ThanatosView {
         .detach();
     }
 
+    /// `indice` é a posição na lista filtrada.
     fn selecionar(&mut self, indice: usize, cx: &mut Context<Self>) {
-        let Some(e) = self.lista.get(indice) else {
+        let visiveis = consulta::filtrar(&self.lista, &self.filtro_texto);
+        let Some(id) = visiveis
+            .get(indice)
+            .and_then(|i| self.lista.get(*i))
+            .map(|e| e.id.clone())
+        else {
             return;
         };
-        if self.selecionado.as_deref() == Some(e.id.as_str()) {
+        self.abrir_id(id, cx);
+    }
+
+    fn abrir_id(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.selecionado.as_deref() == Some(id.as_str()) {
             return;
         }
-        self.selecionado = Some(e.id.clone());
+        self.selecionado = Some(id);
         self.documento = None;
         self.abrir_selecionado(cx);
+    }
+
+    /// Abre em Post-mortems o documento de um resultado de Busca ou Citados.
+    fn ir_para(&mut self, id: String, cx: &mut Context<Self>) {
+        self.abrir_id(id, cx);
+        self.mudar_tela(Tela::Postmortems, cx);
+    }
+
+    /// `thanatos search <termo>` no executor de fundo.
+    fn buscar(&mut self, cx: &mut Context<Self>) {
+        let Some(termo) = consulta::termo_valido(&self.campo_busca.read(cx).value()) else {
+            return;
+        };
+        let Some(dir) = self.dir.clone() else {
+            return;
+        };
+        self.t_busca.invalidar();
+        let Some(g) = self.t_busca.iniciar() else {
+            return;
+        };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let r = cx
+                .background_executor()
+                .spawn(async move { service::buscar(&dir, &termo).map(|h| (termo, h)) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if !v.t_busca.concluir(g) {
+                    return;
+                }
+                v.busca = Some(r);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn mudar_modo_citados(
+        &mut self,
+        modo: ModoCitados,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.modo_citados = modo;
+        self.erro_citados = None;
+        self.campo_citados
+            .update(cx, |c, cx| c.set_placeholder(modo.dica(), window, cx));
+        cx.notify();
+    }
+
+    /// `thanatos cited` no executor de fundo: `git diff`/`gh pr view` e a conferência nos post-mortems.
+    fn conferir_citados(&mut self, cx: &mut Context<Self>) {
+        let Some(ctx) = self.ctx.clone() else {
+            return;
+        };
+        let texto = self.campo_citados.read(cx).value().to_string();
+        let alvo = match consulta::alvo_citados(self.modo_citados, &texto) {
+            Ok(a) => a,
+            Err(e) => {
+                self.erro_citados = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.t_citados.invalidar();
+        let Some(g) = self.t_citados.iniciar() else {
+            return;
+        };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let r = cx
+                .background_executor()
+                .spawn(async move { service::citados(&ctx, &alvo) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if !v.t_citados.concluir(g) {
+                    return;
+                }
+                v.citados = Some(r);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Algum campo de texto da tela tem o foco: as teclas são dele, não do atalho de tela.
+    fn digitando(&self, window: &Window, cx: &App) -> bool {
+        [&self.filtro, &self.campo_busca, &self.campo_citados]
+            .iter()
+            .any(|c| c.read(cx).focus_handle(cx).is_focused(window))
     }
 
     fn tiquetaque(&mut self, cx: &mut Context<Self>) {
@@ -596,7 +760,15 @@ impl ThanatosView {
             }
         };
         Rail::new([
-            RailGroup::new("Consulta", [item(Tela::Postmortems), item(Tela::Fontes)]),
+            RailGroup::new(
+                "Consulta",
+                [
+                    item(Tela::Postmortems),
+                    item(Tela::Fontes),
+                    item(Tela::Busca),
+                    item(Tela::Citados),
+                ],
+            ),
             RailGroup::new("Geração", [item(Tela::Novo)]),
             RailGroup::new("Sistema", [item(Tela::Configuracoes)]),
         ])
@@ -640,12 +812,19 @@ impl ThanatosView {
         });
         let mut tabela = DataTable::new(colunas.collect::<Vec<_>>())
             .fill("lista-postmortems")
-            .empty("Nenhum post-mortem");
-        for e in &self.lista {
-            tabela = tabela.row(vm::celulas_lista(e).into_iter().map(SharedString::from));
-        }
-        if let Some(i) = vm::indice_do_id(&self.lista, self.selecionado.as_deref()) {
-            tabela = tabela.selected(i);
+            .empty(consulta::vazio_do_filtro(&self.filtro_texto));
+        let agora = agora_ms(&self.env);
+        let visiveis = consulta::filtrar(&self.lista, &self.filtro_texto);
+        for (pos, i) in visiveis.iter().enumerate() {
+            let e = &self.lista[*i];
+            tabela = tabela.row(
+                consulta::celulas_lista(e, agora)
+                    .into_iter()
+                    .map(SharedString::from),
+            );
+            if self.selecionado.as_deref() == Some(e.id.as_str()) {
+                tabela = tabela.selected(pos);
+            }
         }
         tabela.on_select(move |i, _, cx| {
             entidade.update(cx, |v, cx| {
@@ -655,7 +834,61 @@ impl ThanatosView {
         })
     }
 
-    fn painel_do_documento(&self) -> gpui::AnyElement {
+    /// Coluna da lista: título com a contagem (`N de M` com filtro), o filtro e a tabela.
+    fn coluna_da_lista(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let p = palette(cx);
+        let mostrados = consulta::filtrar(&self.lista, &self.filtro_texto).len();
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .min_h_0()
+            .gap(px(space::SM))
+            .w(relative(FRACAO_LISTA))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(space::SM))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Post-mortems"),
+                    )
+                    .child(
+                        div()
+                            .text_color(p.muted_fg)
+                            .child(consulta::resumo_da_lista(
+                                mostrados,
+                                self.lista.len(),
+                                &self.filtro_texto,
+                            )),
+                    ),
+            )
+            .child(TextField::new(&self.filtro))
+            .child(self.tabela_da_lista(cx))
+    }
+
+    /// Cabeçalho do documento: linha de estado (correção, PRs, commits, lacunas, quando foi gerado) e o resumo.
+    fn cabecalho_do_documento(&self, c: documento::Cabecalho, cx: &App) -> gpui::Div {
+        let p = palette(cx);
+        let mut estado = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::XS))
+            .child(div().font_weight(FontWeight::MEDIUM).child(c.principal));
+        for parte in c.resto {
+            let cor = if parte.aviso { p.warn } else { p.muted_fg };
+            estado = estado.child(div().text_color(cor).child(format!("· {}", parte.texto)));
+        }
+        let mut cabecalho = div().flex().flex_col().gap(px(space::SM)).child(estado);
+        if !c.resumo.is_empty() {
+            cabecalho = cabecalho.child(div().text_color(p.muted_fg).child(c.resumo));
+        }
+        cabecalho
+    }
+
+    fn painel_do_documento(&self, cx: &App) -> gpui::AnyElement {
         let Some(doc) = &self.documento else {
             let (titulo, dica) = if self.t_documento.carregando() {
                 ("Carregando…", "Lendo o post-mortem.")
@@ -672,26 +905,35 @@ impl ThanatosView {
         };
         let pm = &doc.postmortem;
         let caminho = doc.caminho_md.display().to_string();
+        let cabecalho = documento::cabecalho(pm, agora_ms(&self.env));
         let mut coluna = div().flex().flex_col().min_w_0().gap(px(space::LG));
         let corpo = match &doc.markdown {
-            Some(md) => MarkdownView::new(vm::sem_linha_do_tempo(md)).into_any_element(),
+            Some(md) => MarkdownView::new(documento::sem_secoes(md)).into_any_element(),
             None => EmptyState::new("Sem .md")
                 .hint("O .json existe, mas o .md foi removido.")
                 .into_any_element(),
         };
         coluna = coluna.child(
             Card::new()
-                .title(vm::titulo_do_documento(pm))
-                .meta(format!("até a correção: {}", vm::tempo_ate_a_correcao(pm)))
+                .title(cabecalho.titulo.clone())
+                .meta(pm.id.clone())
                 .action(CopyButton::new("copiar-caminho", caminho).label("Copiar caminho"))
-                .child(corpo),
+                .child(self.cabecalho_do_documento(cabecalho, cx)),
         );
-        let mut linha = Timeline::new();
-        for l in vm::linhas_do_tempo(&pm.timeline) {
-            linha = linha.sourced(l.hora, l.texto, l.fonte, l.tom);
-        }
+        let linhas = documento::linhas_marcadas(pm, &chrono::Local);
+        let linha: gpui::AnyElement = if linhas.is_empty() {
+            EmptyState::new("Sem eventos na linha do tempo.").into_any_element()
+        } else {
+            LinhaDoTempo::new(linhas).into_any_element()
+        };
         coluna
-            .child(Card::new().title("Linha do tempo (UTC)").child(linha))
+            .child(
+                Card::new()
+                    .title("Linha do tempo")
+                    .meta("horário local")
+                    .child(linha),
+            )
+            .child(Card::new().child(corpo))
             .into_any_element()
     }
 
@@ -759,21 +1001,14 @@ impl ThanatosView {
             .flex_1()
             .min_h_0()
             .gap(px(space::LG))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .w(relative(FRACAO_LISTA))
-                    .child(self.tabela_da_lista(cx)),
-            )
+            .child(self.coluna_da_lista(cx))
             .child(
                 div()
                     .id("documento")
                     .flex_1()
                     .min_w_0()
                     .overflow_y_scroll()
-                    .child(self.painel_do_documento()),
+                    .child(self.painel_do_documento(cx)),
             );
         pagina.fill_child(corpo)
     }
@@ -845,6 +1080,142 @@ impl ThanatosView {
         coluna
     }
 
+    fn tela_busca(&self, cx: &mut Context<Self>) -> Page {
+        let cabecalho = PageHeader::new("Busca")
+            .subtitle("Procura um trecho no texto de todos os post-mortems")
+            .description(
+                "Sem caixa e sem expressão regular, como `hades thanatos search`: cada post-mortem aparece com a primeira linha que contém o termo.",
+            );
+        let mut buscar = Button::new("buscar", "Buscar")
+            .icon(IconName::TextSearch)
+            .primary();
+        buscar = if self.dir.is_none() {
+            buscar.disabled("projeto ainda não carregado")
+        } else if self.t_busca.carregando() {
+            buscar.loading(true)
+        } else {
+            let e = cx.entity();
+            buscar.on_click(move |_, _, cx| e.update(cx, |v, cx| v.buscar(cx)))
+        };
+        let formulario = Card::new()
+            .title("Termo")
+            .child(TextField::new(&self.campo_busca))
+            .child(div().flex().gap(px(space::SM)).child(buscar));
+        let pagina = Page::new("pagina-busca")
+            .header(cabecalho)
+            .child(formulario);
+        match &self.busca {
+            None => pagina,
+            Some(Err(e)) => pagina.child(Card::new().title("Não buscou").child(e.clone())),
+            Some(Ok((termo, achados))) => {
+                let entidade = cx.entity();
+                let ids: Vec<String> = achados.iter().map(|h| h.id.clone()).collect();
+                let colunas = COLUNAS_BUSCA
+                    .iter()
+                    .map(|n| (SharedString::from((*n).to_owned()), Align::Start));
+                let mut tabela = DataTable::new(colunas.collect::<Vec<_>>())
+                    .empty(consulta::resumo_da_busca(0, termo));
+                for h in achados {
+                    tabela = tabela.row(
+                        consulta::celulas_busca(h)
+                            .into_iter()
+                            .map(SharedString::from),
+                    );
+                }
+                tabela = tabela.on_select(move |i, _, cx| {
+                    if let Some(id) = ids.get(i).cloned() {
+                        entidade.update(cx, |v, cx| {
+                            v.ir_para(id, cx);
+                            cx.notify();
+                        });
+                    }
+                });
+                pagina.child(
+                    Card::new()
+                        .title("Resultados")
+                        .meta(consulta::resumo_da_busca(achados.len(), termo))
+                        .child(tabela),
+                )
+            }
+        }
+    }
+
+    fn tela_citados(&self, cx: &mut Context<Self>) -> Page {
+        let cabecalho = PageHeader::new("Citados")
+            .subtitle("Arquivos já citados em post-mortem anterior")
+            .description(
+                "Os arquivos tocados pela branch, por uma PR ou dados à mão, conferidos contra os post-mortems gravados, como `hades thanatos cited`.",
+            );
+        let e = cx.entity();
+        let modos = Segmented::new("modo-citados", ModoCitados::TODOS.map(ModoCitados::rotulo))
+            .selected(self.modo_citados.indice())
+            .on_select(move |i, window, cx| {
+                e.update(cx, |v, cx| {
+                    v.mudar_modo_citados(ModoCitados::de_indice(i), window, cx);
+                });
+            });
+        let campo = TextField::new(&self.campo_citados)
+            .label("Arquivos tocados")
+            .error_opt(self.erro_citados);
+        let mut conferir = Button::new("conferir", "Conferir")
+            .icon(IconName::FolderSearch)
+            .primary();
+        conferir = if self.ctx.is_none() {
+            conferir.disabled("projeto ainda não carregado")
+        } else if self.t_citados.carregando() {
+            conferir.loading(true)
+        } else {
+            let e = cx.entity();
+            conferir.on_click(move |_, _, cx| e.update(cx, |v, cx| v.conferir_citados(cx)))
+        };
+        let formulario = Card::new()
+            .title("De onde vêm os arquivos")
+            .child(modos)
+            .child(campo)
+            .child(div().flex().gap(px(space::SM)).child(conferir));
+        let pagina = Page::new("pagina-citados")
+            .header(cabecalho)
+            .child(formulario);
+        match &self.citados {
+            None => pagina,
+            Some(Err(e)) => pagina.child(Card::new().title("Não conferiu").child(e.clone())),
+            Some(Ok(r)) => {
+                let resumo = consulta::resumo_dos_citados(r.tocados, r.citacoes.len());
+                if r.citacoes.is_empty() {
+                    return pagina.child(Card::new().title("Resultado").child(resumo));
+                }
+                let entidade = cx.entity();
+                let ids: Vec<String> = r.citacoes.iter().map(|c| c.id.clone()).collect();
+                let colunas = COLUNAS_CITADOS
+                    .iter()
+                    .map(|n| (SharedString::from((*n).to_owned()), Align::Start));
+                let mut tabela = DataTable::new(colunas.collect::<Vec<_>>());
+                for c in &r.citacoes {
+                    tabela = tabela.row(
+                        consulta::celulas_citados(c, &chrono::Local)
+                            .into_iter()
+                            .map(SharedString::from),
+                    );
+                }
+                tabela = tabela.on_select(move |i, _, cx| {
+                    if let Some(id) = ids.get(i).cloned() {
+                        entidade.update(cx, |v, cx| {
+                            v.ir_para(id, cx);
+                            cx.notify();
+                        });
+                    }
+                });
+                pagina.child(
+                    Card::new()
+                        .title("Já citados")
+                        .badge("leia antes de mexer", Tone::Warn)
+                        .note(resumo)
+                        .child(tabela),
+                )
+            }
+        }
+    }
+
     fn tela_fontes(&self) -> Page {
         let cabecalho = PageHeader::new("Fontes")
             .subtitle("O que cada fonte trouxe para o post-mortem aberto")
@@ -909,6 +1280,8 @@ impl ThanatosView {
             Tela::Postmortems => self.tela_postmortems(cx).into_any_element(),
             Tela::Novo => self.tela_novo(cx).into_any_element(),
             Tela::Fontes => self.tela_fontes().into_any_element(),
+            Tela::Busca => self.tela_busca(cx).into_any_element(),
+            Tela::Citados => self.tela_citados(cx).into_any_element(),
             Tela::Configuracoes => self.tela_configuracoes(cx).into_any_element(),
         }
     }
@@ -961,8 +1334,12 @@ impl Render for ThanatosView {
         div()
             .id("thanatos")
             .track_focus(&self.foco)
-            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, _, cx| {
-                if matches!(v.tela, Tela::Novo | Tela::Configuracoes) {
+            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| {
+                if matches!(
+                    v.tela,
+                    Tela::Novo | Tela::Configuracoes | Tela::Busca | Tela::Citados
+                ) || v.digitando(window, cx)
+                {
                     return;
                 }
                 if let Some(t) = vm::tela_da_tecla(&ev.keystroke.key) {
@@ -1036,6 +1413,8 @@ impl FerramentaEmbutida for ThanatosView {
             vm::CMD_EDITAR => self.editar(cx),
             vm::CMD_REFAZER => self.pedir_refazer(),
             vm::CMD_NOVO => self.mudar_tela(Tela::Novo, cx),
+            vm::CMD_BUSCAR => self.mudar_tela(Tela::Busca, cx),
+            vm::CMD_CITADOS => self.mudar_tela(Tela::Citados, cx),
             _ => return,
         }
         cx.notify();

@@ -17,6 +17,7 @@ use hades_core::project::{pack_of, resolve_project};
 use hades_core::work::{WorkOptions, load_work_env};
 use serde_json::{Value, json};
 use thanatos_core::build::build_postmortem;
+use thanatos_core::cited::{Touched, TouchedError};
 use thanatos_core::gather::{
     Exec, GatherError, GatherOptions, SystemExec, gather, journal_facts, window_of,
 };
@@ -268,54 +269,21 @@ fn show_one(ctx: &Context, id: &str, options: &Options) -> Result<i32, HadesErro
     Ok(exit::OK)
 }
 
-fn last_line(stderr: &str) -> &str {
-    trim(stderr).rsplit('\n').next().unwrap_or("falhou")
-}
-
-fn lines(stdout: &str) -> Vec<String> {
-    stdout
-        .split('\n')
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-/// `touchedFiles` (`src/commands/thanatos.ts:159`).
+/// `touchedFiles` (`src/commands/thanatos.ts:159`): `--base` vence `--pr`, que vence a lista.
 fn touched_files(
     ctx: &Context,
     positional: &[String],
     options: &Options,
 ) -> Result<Vec<String>, HadesError> {
-    if let Some(base) = &options.base {
-        let range = format!("{base}...HEAD");
-        let r = ctx.exec.run("git", &["diff", "--name-only", &range]);
-        if r.status != 0 {
-            return Err(fail(format!("git diff {range}: {}", last_line(&r.stderr))));
-        }
-        return Ok(lines(&r.stdout));
-    }
-    if let Some(pr) = &options.pr {
-        if pr.is_empty() || !pr.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(HadesError::new(format!("--pr é o número da PR: {pr}")));
-        }
-        let args = [
-            "pr",
-            "view",
-            pr,
-            "-R",
-            &ctx.repo,
-            "--json",
-            "files",
-            "--jq",
-            ".files[].path",
-        ];
-        let r = ctx.exec.run("gh", &args);
-        if r.status != 0 {
-            return Err(fail(format!("gh pr view {pr}: {}", last_line(&r.stderr))));
-        }
-        return Ok(lines(&r.stdout));
-    }
-    Ok(positional.to_vec())
+    let alvo = match (&options.base, &options.pr) {
+        (Some(base), _) => Touched::Base(base.clone()),
+        (None, Some(pr)) => Touched::Pr(pr.clone()),
+        (None, None) => Touched::Files(positional.to_vec()),
+    };
+    thanatos_core::cited::touched_files(ctx.exec.as_ref(), &ctx.repo, &alvo).map_err(|e| match e {
+        TouchedError::Usage(m) => HadesError::new(m),
+        TouchedError::Fail(m) => fail(m),
+    })
 }
 
 /// `cited` (`src/commands/thanatos.ts:175`).

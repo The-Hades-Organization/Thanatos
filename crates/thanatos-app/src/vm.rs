@@ -3,10 +3,12 @@
 use hades_ui::Tone;
 use hades_ui::embed::{Comando, Embutida, FerramentaInfo, TelaInfo};
 use hades_ui::icons::IconName;
-use thanatos_core::model::{IndexEntry, Postmortem, SourceStatus, TimelineEntry, TimelineSource};
+use thanatos_core::model::{IndexEntry, Postmortem, SourceStatus, TimelineSource};
 use thanatos_core::render::format_duration;
 
 pub mod config;
+pub mod consulta;
+pub mod documento;
 pub mod novo;
 
 /// Telas da navegação lateral (`design/thanatos.html`).
@@ -15,14 +17,18 @@ pub enum Tela {
     Postmortems,
     Novo,
     Fontes,
+    Busca,
+    Citados,
     Configuracoes,
 }
 
 impl Tela {
-    pub const TODAS: [Tela; 4] = [
+    pub const TODAS: [Tela; 6] = [
         Tela::Postmortems,
         Tela::Novo,
         Tela::Fontes,
+        Tela::Busca,
+        Tela::Citados,
         Tela::Configuracoes,
     ];
 
@@ -49,11 +55,12 @@ impl Tela {
     }
 }
 
-/// Atalho de teclado: `1` a `4` trocam de tela.
 /// Telas do trilho, na ordem em que o painel as mostra; Configurações fica por último para sair com `integrado`.
 pub const TELAS: &[TelaInfo] = &[
     tela_info(Tela::Postmortems),
     tela_info(Tela::Fontes),
+    tela_info(Tela::Busca),
+    tela_info(Tela::Citados),
     tela_info(Tela::Novo),
     tela_info(Tela::Configuracoes),
 ];
@@ -85,6 +92,22 @@ pub const COMANDOS: &[Comando] = &[
         atalho: None,
     },
     Comando {
+        id: CMD_BUSCAR,
+        grupo: "Consulta",
+        rotulo: "Buscar nos post-mortems",
+        descricao: Some("Procura um trecho no texto de todos os post-mortems"),
+        icone: IconName::TextSearch,
+        atalho: None,
+    },
+    Comando {
+        id: CMD_CITADOS,
+        grupo: "Consulta",
+        rotulo: "Arquivos já citados",
+        descricao: Some("Confere se os arquivos tocados já apareceram em post-mortem anterior"),
+        icone: IconName::FolderSearch,
+        atalho: None,
+    },
+    Comando {
         id: CMD_NOVO,
         grupo: "Geração",
         rotulo: "Novo post-mortem",
@@ -98,12 +121,16 @@ pub const CMD_RECARREGAR: &str = "recarregar";
 pub const CMD_EDITAR: &str = "editar";
 pub const CMD_REFAZER: &str = "refazer";
 pub const CMD_NOVO: &str = "novo";
+pub const CMD_BUSCAR: &str = "buscar";
+pub const CMD_CITADOS: &str = "citados";
 
 const fn tela_info(t: Tela) -> TelaInfo {
     let (id, rotulo, icone) = match t {
         Tela::Postmortems => ("postmortems", "Post-mortems", IconName::Skull),
         Tela::Novo => ("novo", "Novo", IconName::Plus),
         Tela::Fontes => ("fontes", "Fontes", IconName::History),
+        Tela::Busca => ("busca", "Busca", IconName::TextSearch),
+        Tela::Citados => ("citados", "Citados", IconName::FolderSearch),
         Tela::Configuracoes => (
             "configuracoes",
             "Configurações",
@@ -138,12 +165,15 @@ pub fn tela_embutida(id: Option<&str>, opts: Embutida) -> Tela {
         .unwrap_or(Tela::Postmortems)
 }
 
+/// Atalho de teclado: `1` a `6` trocam de tela.
 pub fn tela_da_tecla(tecla: &str) -> Option<Tela> {
     match tecla {
         "1" => Some(Tela::Postmortems),
         "2" => Some(Tela::Novo),
         "3" => Some(Tela::Fontes),
         "4" => Some(Tela::Configuracoes),
+        "5" => Some(Tela::Busca),
+        "6" => Some(Tela::Citados),
         _ => None,
     }
 }
@@ -186,28 +216,6 @@ impl Tarefa {
     }
 }
 
-pub const COLUNAS_LISTA: [&str; 3] = ["Id", "Criado (UTC)", "Lacunas"];
-
-/// `2026-11-21T13:02:44.000Z` → `2026-11-21 13:02`; texto que não é ISO volta como veio.
-pub fn data_hora(ts: &str) -> String {
-    match (ts.get(..10), ts.get(11..16)) {
-        (Some(dia), Some(hora)) if ts.as_bytes().get(10) == Some(&b'T') => format!("{dia} {hora}"),
-        _ => ts.to_owned(),
-    }
-}
-
-/// `13:02` da linha do tempo; texto que não é ISO volta como veio.
-pub fn hora(ts: &str) -> String {
-    match ts.get(11..16) {
-        Some(h) if ts.as_bytes().get(10) == Some(&b'T') => h.to_owned(),
-        _ => ts.to_owned(),
-    }
-}
-
-pub fn celulas_lista(e: &IndexEntry) -> [String; 3] {
-    [e.id.clone(), data_hora(&e.created_at), e.gaps.to_string()]
-}
-
 /// O id selecionado só vale se ainda está na lista recarregada; senão cai no primeiro (ou em nenhum).
 pub fn selecao_valida(lista: &[IndexEntry], atual: Option<&str>) -> Option<String> {
     atual
@@ -218,68 +226,6 @@ pub fn selecao_valida(lista: &[IndexEntry], atual: Option<&str>) -> Option<Strin
 
 pub fn indice_do_id(lista: &[IndexEntry], id: Option<&str>) -> Option<usize> {
     id.and_then(|id| lista.iter().position(|e| e.id == id))
-}
-
-pub fn rotulo_da_fonte(fonte: TimelineSource) -> &'static str {
-    match fonte {
-        TimelineSource::Git => "git",
-        TimelineSource::Gh => "gh",
-        TimelineSource::Diario => "diário",
-        TimelineSource::Fonte => "plugin",
-    }
-}
-
-/// A cor identifica a origem do evento, não o estado.
-pub fn tom_da_fonte(fonte: TimelineSource) -> Tone {
-    match fonte {
-        TimelineSource::Git => Tone::Info,
-        TimelineSource::Gh => Tone::Vivo,
-        TimelineSource::Diario => Tone::Neutral,
-        TimelineSource::Fonte => Tone::Warn,
-    }
-}
-
-/// Uma linha da linha do tempo: hora UTC, texto, rótulo e tom da fonte.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LinhaDoTempo {
-    pub hora: String,
-    pub texto: String,
-    pub fonte: &'static str,
-    pub tom: Tone,
-}
-
-pub fn linhas_do_tempo(entradas: &[TimelineEntry]) -> Vec<LinhaDoTempo> {
-    entradas
-        .iter()
-        .map(|e| LinhaDoTempo {
-            hora: hora(&e.ts),
-            texto: e.text.clone(),
-            fonte: rotulo_da_fonte(e.source),
-            tom: tom_da_fonte(e.source),
-        })
-        .collect()
-}
-
-const SECAO_LINHA_DO_TEMPO: &str = "## Linha do tempo";
-
-/// O `.md` sem a seção da linha do tempo, que o app desenha com o componente próprio (hora em mono, cor só na fonte).
-pub fn sem_linha_do_tempo(markdown: &str) -> String {
-    let mut fora = false;
-    let mut saida: Vec<&str> = Vec::new();
-    for linha in markdown.lines() {
-        if linha.starts_with("## ") {
-            fora = linha.starts_with(SECAO_LINHA_DO_TEMPO);
-        }
-        if !fora {
-            saida.push(linha);
-        }
-    }
-    saida.join("\n")
-}
-
-/// Título da página do documento: `pr-1234 · fila travava o pronto`.
-pub fn titulo_do_documento(pm: &Postmortem) -> String {
-    format!("{} · {}", pm.id, pm.title)
 }
 
 /// Tempo até a correção, no formato do `.md`, ou `—` quando a fonte não o sabe.

@@ -201,3 +201,65 @@ fn sem_instalacao_nao_ha_onde_gravar() {
     let f = ConfigDoCore::new(env, PathBuf::from("/nao/existe"));
     assert!(f.ler().is_err());
 }
+
+fn gravado(dir: &Path, id: &str, titulo: &str, arquivos: &[&str]) {
+    let pm: Postmortem = serde_json::from_value(serde_json::json!({
+        "v": 1, "id": id, "input": {"kind": "pr", "number": 1},
+        "createdAt": "2026-11-21T14:00:00.000Z", "title": titulo, "summary": "", "impact": "",
+        "timeline": [], "cause": "", "fix": "",
+        "fixData": {"prs": [{"number": 1, "title": "t", "author": "ana", "url": "u", "branch": "b",
+                             "mergedAt": "2026-11-21T13:00:00Z"}],
+                    "commits": [], "files": arquivos, "authors": [], "timeToFix": null},
+        "source": {"status": "absent", "note": "", "metrics": []},
+        "gaps": [],
+    }))
+    .unwrap();
+    thanatos_core::store::save_postmortem(dir, &pm).unwrap();
+}
+
+fn contexto_em(dir: &Path) -> Contexto {
+    Contexto {
+        dir: dir.to_path_buf(),
+        slug: "acme__demo".into(),
+        repo: "acme/demo".into(),
+        repo_top: dir.to_path_buf(),
+        card_pattern: None,
+        plugin_env: None,
+        credenciais: None,
+        journal_root: dir.to_path_buf(),
+        ajustes: thanatos_core::settings::DEFAULTS,
+        gh_token: None,
+    }
+}
+
+#[test]
+fn busca_acha_o_trecho_sem_caixa() {
+    let d = tempfile::tempdir().unwrap();
+    gravado(d.path(), "pr-1", "fila travava", &[]);
+    gravado(d.path(), "pr-2", "gateway lento", &[]);
+    let achados = buscar(d.path(), "GATEWAY").unwrap();
+    assert_eq!(achados.len(), 1);
+    assert_eq!(achados[0].id, "pr-2");
+    assert!(buscar(d.path(), "nada disso").unwrap().is_empty());
+}
+
+#[test]
+fn citados_da_lista_de_arquivos() {
+    let d = tempfile::tempdir().unwrap();
+    gravado(
+        d.path(),
+        "pr-1",
+        "fila travava",
+        &["src/fila.ts", "src/x.ts"],
+    );
+    let ctx = contexto_em(d.path());
+    let alvo = Touched::Files(vec!["src/fila.ts".into(), "src/novo.ts".into()]);
+    let r = citados(&ctx, &alvo).unwrap();
+    assert_eq!(r.tocados, 2);
+    assert_eq!(r.citacoes.len(), 1);
+    assert_eq!(r.citacoes[0].file, "src/fila.ts");
+    assert_eq!(
+        r.citacoes[0].merged_at.as_deref(),
+        Some("2026-11-21T13:00:00Z")
+    );
+}
