@@ -1,28 +1,31 @@
 # Thanatos
 
-Thanatos: ferramenta do Hades, reescrita em Rust.
+**English** · [Português (Brasil)](README.pt-BR.md)
+
+Thanatos: a Hades tool, rewritten in Rust.
 
 ## Crates
 
-- `crates/thanatos-core`: regra de negócio, sem interface.
-- `crates/thanatos-cli`: binário `thanatos` (clap).
-- `crates/thanatos-app`: view gpui exportada e binário `thanatos-app`.
+- `crates/thanatos-core`: business rules, no interface.
+- `crates/thanatos-cli`: the `thanatos` binary (clap).
+- `crates/thanatos-app`: exported gpui view and the `thanatos-app` binary.
 
-## Estado
+## Status
 
-- **CLI:** o binário `thanatos` cobre o `hades thanatos` (`new`, `list`, `show`, `search` e `cited`); a paridade com a
-  versão em TypeScript roda no CI (`parity/cases.toml`).
-- **App:** o `thanatos-app` tem as telas Post-mortems (lista com filtro por id ou título, documento com a linha de
-  estado e a linha do tempo em horário local, com o início da contagem e a correção), Fontes, Busca, Citados, Novo e
-  Configurações, e é embutível no painel do Hades (`FerramentaEmbutida`, Hades-UI v0.3.0).
-- **Ligar no Hades:** com `HADES_THANATOS_IMPL=rust` (Configurações, grupo Orquestração), o `hades thanatos …` passa a
-  chamar o binário `thanatos` do `HADES_THANATOS_BIN` ou do PATH; sem o binário o comando falha com código 69, sem
-  voltar ao TS. O padrão `ts` segue usando a versão em TypeScript.
+- **CLI:** the `thanatos` binary covers `hades thanatos` (`new`, `list`, `show`, `search` and `cited`). Parity with the
+  TypeScript version runs in CI (`parity/cases.toml`).
+- **App:** `thanatos-app` has the screens Post-mortems (a list with a filter by id or title, and the document with the
+  status line and the timeline in local time, with the start of the count and the fix), Fontes (sources), Busca
+  (search), Citados (cited), Novo (new) and Configurações (settings). It can be embedded in the Hades panel
+  (`FerramentaEmbutida`, Hades-UI v0.3.0).
+- **Enable it in Hades:** with `HADES_THANATOS_IMPL=rust` (Configurações, Orquestração group), `hades thanatos …` calls
+  the `thanatos` binary from `HADES_THANATOS_BIN` or from PATH. Without the binary the command fails with code 69 and
+  does not fall back to TS. The default `ts` keeps using the TypeScript version.
 
-## Relação com o Hades-Skill
+## Relationship with Hades-Skill
 
-Faz parte da reescrita em Rust das ferramentas do [Hades-Skill](https://github.com/The-Hades-Organization/Hades-Skill). O Hades-Skill continua sendo a fonte até o corte, quando passa a chamar o binário.
+This is part of the Rust rewrite of the [Hades-Skill](https://github.com/The-Hades-Organization/Hades-Skill) tools. Hades-Skill remains the source until the cutover, when it starts calling the binary.
 
-## Licença
+## License
 
-MIT. Veja `LICENSE`.
+MIT. See `LICENSE`.
